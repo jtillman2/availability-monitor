@@ -1,0 +1,21 @@
+[Unit]
+Description=Local test endpoints for the availability monitor (127.0.0.1:8080)
+After=network.target
+
+[Service]
+Type=simple
+User=availmon
+Group=availmon
+WorkingDirectory=/opt/availability-monitor
+ExecStart=/usr/bin/python3 /opt/availability-monitor/test_server.py --port 8080
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

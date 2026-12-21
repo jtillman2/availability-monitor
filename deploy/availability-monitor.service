@@ -1,0 +1,22 @@
+[Unit]
+Description=Availability monitor for three HTTP endpoints
+Wants=network-online.target test-server.service
+After=network-online.target test-server.service
+
+[Service]
+Type=simple
+User=availmon
+Group=availmon
+WorkingDirectory=/opt/availability-monitor
+ExecStart=/usr/bin/python3 /opt/availability-monitor/monitor.py --config /opt/availability-monitor/config.json
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
