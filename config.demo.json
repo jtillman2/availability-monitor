@@ -1,0 +1,10 @@
+{
+  "interval_seconds": 2,
+  "timeout_seconds": 0.5,
+  "alert_threshold": 3,
+  "endpoints": [
+    {"name": "a", "url": "http://127.0.0.1:8080/a"},
+    {"name": "b", "url": "http://127.0.0.1:8080/b"},
+    {"name": "c", "url": "http://127.0.0.1:8080/c"}
+  ]
+}
