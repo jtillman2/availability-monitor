@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project: never commit keys, credentials or the interview brief
+*.pdf
+*.pem
+*.key
+*.ppk
+id_rsa*
+id_ed25519*
