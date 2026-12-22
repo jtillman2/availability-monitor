@@ -18,16 +18,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-DEFAULT_INTERVAL_SECONDS = 30
-DEFAULT_TIMEOUT_SECONDS = 5
+DEFAULT_INTERVAL_SECONDS = 30   # between cycle starts, not between cycle end and next start
+DEFAULT_TIMEOUT_SECONDS = 5     # total per check, not per socket read
 DEFAULT_ALERT_THRESHOLD = 3
-READ_CHUNK_BYTES = 65536
+READ_CHUNK_BYTES = 65536        # read the body in chunks so a large response is never held in memory
 
 
 def log(message):
     """Print one line with a UTC timestamp. Under systemd, stdout goes to journald."""
+    # Wall-clock time is right for log timestamps; durations use time.monotonic().
     stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-    print(f"{stamp} {message}", flush=True)
+    print(f"{stamp} {message}", flush=True)  # flush: don't let lines sit in a buffer before journald sees them
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +37,7 @@ def log(message):
 
 @dataclass
 class CheckResult:
+    """Outcome of one check. Exactly one of status and error is set."""
     ok: bool                # True only for HTTP 2xx
     status: int | None      # HTTP status, if a full response arrived
     error: str | None       # short error type, if there was no usable response
@@ -43,8 +45,11 @@ class CheckResult:
 
 
 def classify_error(exc):
-    """Map an exception to a short error type for the log. Order matters:
-    gaierror, ConnectionRefusedError and SSLError are all subclasses of OSError."""
+    """Return a short error type for the log, such as "dns_error" or "timeout".
+
+    Order matters: gaierror, ConnectionRefusedError and SSLError are all
+    subclasses of OSError, so they must be checked before OSError.
+    """
     if isinstance(exc, socket.gaierror):
         return "dns_error"
     if isinstance(exc, ConnectionRefusedError):
@@ -53,18 +58,20 @@ def classify_error(exc):
         return "tls_error"
     if isinstance(exc, TimeoutError):          # socket.timeout is an alias of TimeoutError
         return "timeout"
-    if isinstance(exc, OSError):
+    if isinstance(exc, OSError):               # e.g. connection reset, network unreachable
         return "connection_error"
-    if isinstance(exc, http.client.HTTPException):
+    if isinstance(exc, http.client.HTTPException):  # malformed or truncated HTTP response
         return "protocol_error"
     return "unexpected_error"
 
 
 def http_get_status(url, timeout, shared):
-    """Runs in the worker thread. GET the URL, read the whole body, return the status.
+    """GET the URL, read the whole body and return the HTTP status code.
 
-    http.client never follows redirects, so a 3xx comes back as a plain status.
-    The socket timeout limits each blocking operation; the caller enforces the total.
+    Runs in the worker thread started by check_endpoint. http.client never
+    follows redirects, so a 3xx comes back as a plain status. The socket
+    timeout bounds each socket operation (not the DNS lookup); the caller
+    enforces the total deadline. Exceptions propagate to the caller.
     """
     parts = urlsplit(url)
     if parts.scheme == "https":
@@ -77,13 +84,15 @@ def http_get_status(url, timeout, shared):
     if parts.query:
         path += "?" + parts.query
     try:
-        conn.connect()
+        conn.connect()  # DNS lookup, TCP connect and, for HTTPS, the TLS handshake
         # Save the socket now: getresponse() sets conn.sock to None when the
         # server will close the connection, and the caller needs it at the deadline.
         shared["sock"] = conn.sock
         conn.request("GET", path)
         response = conn.getresponse()
-        while response.read(READ_CHUNK_BYTES):  # read and discard the body
+        # Read the body inside the deadline, so a fast 200 followed by a
+        # stalled body still counts as a timeout.
+        while response.read(READ_CHUNK_BYTES):
             pass
         return response.status
     finally:
@@ -91,29 +100,42 @@ def http_get_status(url, timeout, shared):
 
 
 def abort_socket(sock):
-    """Wake a worker that is blocked reading, so its thread ends instead of piling up."""
+    """Shut down a timed-out worker's socket so its blocked read returns at once.
+
+    Without this, a server that trickles bytes could keep the worker thread
+    alive long after the deadline, and threads would pile up during an outage.
+    """
     if sock is None:
-        return  # worker is still in DNS or connect(); only the socket timeout can end it
+        # connect() hasn't returned yet, so there is nothing to close. A slow
+        # TCP connect or TLS handshake ends at the socket timeout; a slow DNS
+        # lookup cannot be interrupted and lasts until the resolver gives up.
+        return
     try:
-        sock.shutdown(socket.SHUT_RDWR)
+        sock.shutdown(socket.SHUT_RDWR)  # close() alone may not wake a read blocked in another thread
     except OSError:
-        pass  # already closed by the worker
+        pass  # the worker already closed it
     sock.close()
 
 
 def check_endpoint(url, timeout):
-    """Check one URL. Never raises. `timeout` caps the whole request:
-    DNS, connect, TLS, sending, response headers and body."""
+    """Check one URL and return a CheckResult. Never raises.
+
+    `timeout` caps the whole request: DNS, connect, TLS, sending, response
+    headers and body. A socket timeout alone can't do that, because it applies
+    to each read separately and not at all to DNS, so the request runs in a
+    worker thread and we wait for it at most `timeout` seconds.
+    """
     outcome = {}  # the worker writes "status" or "error" here
     shared = {}   # the worker saves its socket here once connected
 
     def worker():
         try:
             outcome["status"] = http_get_status(url, timeout, shared)
-        except Exception as exc:
+        except Exception as exc:  # any failure is a failed check, never a crashed monitor
             outcome["error"] = classify_error(exc)
 
-    start = time.monotonic()
+    start = time.monotonic()  # monotonic: elapsed time is unaffected by system clock changes
+    # daemon=True: a worker stuck in DNS can't stop the process from exiting.
     thread = threading.Thread(target=worker, name="check-worker", daemon=True)
     thread.start()
     thread.join(timeout)
@@ -134,21 +156,22 @@ def check_endpoint(url, timeout):
 
 @dataclass
 class EndpointState:
+    """Alert state for one endpoint. Kept in memory only, so it resets when the monitor restarts."""
     failures: int = 0       # consecutive failures
     alerting: bool = False  # True while an ALERT is open for the current outage
 
 
 def update_state(state, ok, threshold):
-    """Apply one check result. Returns "ALERT", "RECOVERY" or None."""
+    """Apply one check result to `state`. Returns "ALERT", "RECOVERY" or None."""
     if ok:
         state.failures = 0
         if state.alerting:
-            state.alerting = False
+            state.alerting = False  # clearing it lets a later outage alert again
             return "RECOVERY"
-        return None
+        return None  # no RECOVERY unless an alert was actually sent
     state.failures += 1
     if state.failures >= threshold and not state.alerting:
-        state.alerting = True
+        state.alerting = True  # suppresses further alerts for the rest of this outage
         return "ALERT"
     return None  # below threshold, or alert already open for this outage
 
@@ -158,9 +181,12 @@ def update_state(state, ok, threshold):
 # ---------------------------------------------------------------------------
 
 def run_cycle(endpoints, states, timeout, threshold):
-    """Check each endpoint once, in order. One failure never stops the others."""
+    """Check each endpoint once, in order, and log the results.
+
+    check_endpoint never raises, so one failing endpoint never stops the others.
+    """
     for endpoint in endpoints:
-        name = endpoint["name"]
+        name = endpoint["name"]  # log by name only: a URL may contain credentials or tokens
         result = check_endpoint(endpoint["url"], timeout)
         state = states[name]
         event = update_state(state, result.ok, threshold)
@@ -175,7 +201,11 @@ def run_cycle(endpoints, states, timeout, threshold):
 
 
 def next_tick(scheduled, now, interval):
-    """Return (next start time not in the past, number of ticks skipped)."""
+    """Return (next start time not in the past, number of ticks skipped).
+
+    If the cycle overran, the missed ticks are skipped rather than run back to
+    back, so the monitor never tries to catch up with a burst of cycles.
+    """
     scheduled += interval
     skipped = 0
     while scheduled < now:
@@ -185,12 +215,18 @@ def next_tick(scheduled, now, interval):
 
 
 def run_forever(config):
-    """Start one cycle per interval on fixed monotonic ticks. Cycles never overlap
-    because they run in this single thread; if one overruns, missed ticks are skipped."""
+    """Run one cycle per interval until the process is stopped.
+
+    Cycles never overlap because they run in this single thread. Start times
+    are fixed ticks on the monotonic clock rather than "sleep `interval` after
+    each cycle", so the schedule doesn't drift by the length of each cycle.
+    """
     endpoints = config["endpoints"]
     interval = config["interval_seconds"]
     timeout = config["timeout_seconds"]
     threshold = config["alert_threshold"]
+
+    # In memory only: failure counts and open alerts are lost on restart.
     states = {endpoint["name"]: EndpointState() for endpoint in endpoints}
     log(f"START endpoints={len(endpoints)} interval_s={interval} "
         f"timeout_s={timeout} alert_threshold={threshold}")
@@ -211,7 +247,11 @@ def run_forever(config):
 # ---------------------------------------------------------------------------
 
 def load_config(path):
-    """Read the JSON config, fill defaults and reject configs that cannot work."""
+    """Read the JSON config, fill in defaults and return it as a dict.
+
+    Raises ValueError for a config that cannot work, so a bad config fails at
+    startup instead of misbehaving later.
+    """
     with open(path, encoding="utf-8") as f:
         config = json.load(f)
     config.setdefault("interval_seconds", DEFAULT_INTERVAL_SECONDS)
@@ -220,11 +260,12 @@ def load_config(path):
 
     endpoints = config["endpoints"]
     names = [endpoint["name"] for endpoint in endpoints]
-    if len(set(names)) != len(names):
+    if len(set(names)) != len(names):  # names key the alert state, so they must be unique
         raise ValueError("endpoint names must be unique")
     for endpoint in endpoints:
         if urlsplit(endpoint["url"]).scheme not in ("http", "https"):
             raise ValueError(f"endpoint {endpoint['name']}: URL must start with http:// or https://")
+    # Worst case, every check uses its full timeout; that must still fit in one interval.
     if len(endpoints) * config["timeout_seconds"] >= config["interval_seconds"]:
         raise ValueError("number of endpoints x timeout_seconds must be less than "
                          "interval_seconds, so a cycle always fits")
@@ -232,13 +273,14 @@ def load_config(path):
 
 
 def main():
+    """Parse --config, load the config and run the monitor until stopped."""
     parser = argparse.ArgumentParser(description="Simple HTTP availability monitor")
     parser.add_argument("--config", default="config.json", help="path to the JSON config")
     args = parser.parse_args()
     config = load_config(args.config)
     try:
         run_forever(config)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:  # Ctrl-C when run by hand; systemd stops it with SIGTERM instead
         log("STOP")
 
 
