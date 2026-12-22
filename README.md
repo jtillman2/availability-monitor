@@ -1,6 +1,6 @@
 # availability-monitor
 
-A small HTTP availability monitor (Scenario 2, Cloud Architecture and SRE demo). It checks three endpoints on a fixed interval, logs every check, and raises one ALERT per outage and one RECOVERY after it. It runs unattended under systemd on an OCI Always Free VM. Python 3.12, standard library only.
+A small HTTP availability monitor (Scenario 2). It checks three endpoints on a fixed interval, logs every check, and raises one ALERT per outage and one RECOVERY after it. It runs unattended under systemd on an OCI Always Free VM. Python 3.12, standard library only.
 
 ## Architecture
 
