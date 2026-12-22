@@ -4,24 +4,23 @@ A small HTTP availability monitor (Scenario 2). It checks three endpoints on a f
 
 ## Architecture
 
-```
- Evaluator / candidate laptop
-        |  SSH (TCP 22) only, from <YOUR_IP>/32
-        v
-+--------------------------- OCI VM (Ubuntu 24.04, E2.1.Micro) ---------------------------+
-|  OCI security list: ingress TCP 22 from <YOUR_IP>/32 only                                 |
-|  Host firewall (iptables): allow 22 + loopback, reject everything else                    |
-|                                                                                           |
-|   systemd                                                                                 |
-|    |-- availability-monitor.service (user availmon)                                       |
-|    |      monitor.py --config config.json                                                 |
-|    |        every interval: GET /a, /b, /c in order  ------------+                        |
-|    |                                                             |  127.0.0.1:8080        |
-|    |-- test-server.service (user availmon)                       v                        |
-|           test_server.py: /a /b /c, modes ok|fail|redirect|slow                          |
-|                                                                                           |
-|   stdout of both services --> journald  (journalctl -u availability-monitor)              |
-+-------------------------------------------------------------------------------------------+
+```mermaid
+flowchart TB
+    laptop["My laptop"]
+    seclist["OCI security list<br/>only TCP 22, only from my IP"]
+
+    subgraph vm["OCI VM: Ubuntu 24.04, E2.1.Micro"]
+        fw["Host firewall (iptables)<br/>only port 22 from outside"]
+        subgraph sd["systemd: starts at boot, restarts after a crash"]
+            monitor["Monitor<br/>3 failures in a row = 1 ALERT<br/>next success = 1 RECOVERY"]
+            server["Test server, 127.0.0.1:8080<br/>/a, /b, /c<br/>ok, fail, redirect, slow"]
+        end
+        logs[("journald logs")]
+    end
+
+    laptop -->|SSH| seclist --> fw
+    monitor -->|"GET a, b, c in order<br/>every 30 s (demo: 2 s)"| server
+    monitor -->|"every check, ALERT, RECOVERY"| logs
 ```
 
 Nothing listens on a public interface except SSH. The test server binds to 127.0.0.1 only.
