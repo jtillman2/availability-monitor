@@ -39,6 +39,7 @@ def free_port():
 
 
 def count_workers():
+    """Number of monitor worker threads still alive (they are named check-worker)."""
     return sum(1 for t in threading.enumerate() if t.name == "check-worker")
 
 
@@ -46,6 +47,7 @@ class AlertStateTests(unittest.TestCase):
     """Sequence tests: no network, no waiting. "F" = failure, "S" = success."""
 
     def run_sequence(self, sequence):
+        """Feed the results to a fresh state and return the event from each step."""
         state = monitor.EndpointState()
         return [monitor.update_state(state, step == "S", threshold=3) for step in sequence]
 
@@ -65,7 +67,7 @@ class HttpCheckTests(unittest.TestCase):
     """Real HTTP against the local test server."""
 
     def setUp(self):
-        SERVER.modes.update(a="ok", b="ok", c="ok")
+        SERVER.modes.update(a="ok", b="ok", c="ok")  # tests share one server, so reset its modes
 
     def test_200_is_success(self):
         result = monitor.check_endpoint(BASE_URL + "/a", timeout=1)
@@ -90,12 +92,15 @@ class HttpCheckTests(unittest.TestCase):
         result = monitor.check_endpoint(BASE_URL + "/a", timeout=0.5)
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "timeout")
+        # Ended by our 0.5 s deadline, not by the server's ~10 s body.
         self.assertGreaterEqual(result.elapsed_ms, 450)
         self.assertLess(result.elapsed_ms, 1500)
 
     def test_worker_thread_ends_after_timeout(self):
         """Closing the saved socket at the deadline ends the worker thread."""
         SERVER.modes["a"] = "slow"
+        # Compare with the count before, not zero: the slow-DNS test's worker
+        # can still be sleeping, and nothing can interrupt it.
         before = count_workers()
         monitor.check_endpoint(BASE_URL + "/a", timeout=0.5)
         deadline = time.monotonic() + 1
@@ -109,6 +114,8 @@ class HttpCheckTests(unittest.TestCase):
             time.sleep(2)
             raise socket.gaierror("simulated slow DNS")
 
+        # The patch is process-wide, so it also applies inside the worker thread;
+        # no real DNS lookup happens.
         with mock.patch("socket.getaddrinfo", side_effect=slow_lookup):
             result = monitor.check_endpoint("http://slow-dns.example/", timeout=0.5)
         self.assertEqual(result.error, "timeout")
@@ -125,6 +132,8 @@ class CycleTests(unittest.TestCase):
 
     def test_one_failing_endpoint_does_not_stop_the_others(self):
         SERVER.modes.update(a="ok", c="ok")
+        # The dead endpoint is checked first, so the healthy ones run after a failure.
+        # Timeout 5 s so Windows reports connection_refused rather than timeout.
         endpoints = [
             {"name": "down", "url": f"http://127.0.0.1:{free_port()}/"},
             {"name": "a", "url": BASE_URL + "/a"},
@@ -165,6 +174,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(len(config["endpoints"]), 3)
 
     def test_rejects_cycle_that_cannot_fit(self):
+        # 3 endpoints x 1 s timeout = 3 s, which can't fit in a 2 s interval.
         config = {"interval_seconds": 2, "timeout_seconds": 1,
                   "endpoints": [{"name": n, "url": "http://127.0.0.1/"} for n in "abc"]}
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
